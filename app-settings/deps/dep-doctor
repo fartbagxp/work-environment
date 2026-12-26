@@ -1,0 +1,638 @@
+#!/usr/bin/env python3
+"""dep-doctor: check that every project's pnpm/Node, uv/Python and GitHub Actions
+dependencies work and match the local mise setup.
+
+  dep-doctor                  check every git repo under ~/code/self (skips archive/)
+  dep-doctor doge resume      check only these projects (names or paths)
+  dep-doctor --only python    only the python checks (node, python, actions, dependabot)
+  dep-doctor --fix            update deps, then check again (never commits)
+
+The "setup" is whatever node, pnpm, python and uv resolve to in $HOME (your global
+mise config), plus mise's minimum_release_age setting.
+"""
+
+import argparse
+import concurrent.futures as cf
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+ROOT = Path(os.environ.get("DEP_DOCTOR_ROOT", Path.home() / "code" / "self"))
+SKIP_PROJECTS = {"archive"}
+PRUNE = {"node_modules", ".venv", "venv", "dist", "build", "target", "__pycache__", ".next", ".svelte-kit"}
+AREAS = ("node", "python", "actions", "dependabot")
+LEVEL_ORDER = {"FAIL": 0, "WARN": 1, "INFO": 2}
+SETUP_ACTIONS = {
+    "actions/setup-node": ("node-version", "node"),
+    "actions/setup-python": ("python-version", "python"),
+    "astral-sh/setup-uv": ("version", "uv"),
+    "pnpm/action-setup": ("version", "pnpm"),
+}
+
+
+@dataclass
+class Issue:
+    project: str
+    area: str
+    level: str
+    msg: str
+
+
+@dataclass
+class Setup:
+    node: tuple | None = None
+    pnpm: tuple | None = None
+    python: tuple | None = None
+    uv: tuple | None = None
+    min_age_days: int = 0
+    missing: list = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def run(cmd, cwd, timeout=300, env=None):
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                           env=env, stdin=subprocess.DEVNULL)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: not installed"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]}: timed out after {timeout}s"
+
+
+def first_error(text, limit=150):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    pick = next((l for l in lines if re.search(r"ERR_|error|Error|failed|×", l)), lines[-1] if lines else "")
+    return pick if len(pick) <= limit else pick[: limit - 1] + "…"
+
+
+def vtuple(s):
+    m = re.search(r"(\d+(?:\.\d+)*)", str(s))
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def pad(t, n=3):
+    return tuple(t) + (0,) * (n - len(t))
+
+
+def fmt(t, n=None):
+    return ".".join(map(str, t[:n] if n else t)) if t else "?"
+
+
+def py_satisfies(ver, spec):
+    """PEP 440 specifier check for plain release versions. None = could not judge."""
+    for clause in filter(None, (c.strip() for c in spec.split(","))):
+        m = re.fullmatch(r"(~=|===|==|!=|<=|>=|<|>)\s*(\d+(?:\.\d+)*)(\.\*)?", clause)
+        if not m:
+            return None
+        op, raw, wild = m.groups()
+        want = vtuple(raw)
+        if wild or op == "~=":
+            prefix = want if wild else want[:-1]
+            same = ver[: len(prefix)] == prefix
+            ok = {"~=": pad(ver, 4) >= pad(want, 4) and same, "!=": not same}.get(op, same)
+        else:
+            n = max(len(ver), len(want), 3)
+            a, b = pad(ver, n), pad(want, n)
+            ok = {"==": a == b, "===": a == b, "!=": a != b, "<=": a <= b,
+                  ">=": a >= b, "<": a < b, ">": a > b}[op]
+        if not ok:
+            return False
+    return True
+
+
+def _bump(nums, i):
+    t = list(nums[: i + 1])
+    t[i] += 1
+    return pad(tuple(t))
+
+
+def _semver_comp(ver, tok):
+    m = re.fullmatch(r"(\^|~|>=|<=|>|<|=)?v?(.*)", tok)
+    op, rest = m.group(1) or "", m.group(2)
+    nums = []
+    for part in rest.split("."):
+        d = re.match(r"\d+", part)
+        if not d:
+            break  # x, *, or empty: wildcard from here
+        nums.append(int(d.group()))
+    if not nums:
+        return True if rest in ("", "x", "X", "*") else None
+    lo, partial = pad(tuple(nums)), len(nums) < 3
+    if op == "^":
+        return lo <= ver < _bump(nums, next((i for i, n in enumerate(nums) if n), len(nums) - 1))
+    if op == "~":
+        return lo <= ver < _bump(nums, 1 if len(nums) >= 2 else 0)
+    if op in ("", "="):
+        return lo <= ver < _bump(nums, len(nums) - 1) if partial else ver == lo
+    if op == ">=":
+        return ver >= lo
+    if op == ">":
+        return ver >= _bump(nums, len(nums) - 1) if partial else ver > lo
+    if op == "<":
+        return ver < lo
+    return ver < _bump(nums, len(nums) - 1) if partial else ver <= lo  # <=
+
+
+def semver_satisfies(ver, rng):
+    """npm-style range check (||, hyphen, ^, ~, x-ranges). None = could not judge."""
+    ver, rng = pad(ver), rng.strip()
+    if rng in ("", "*", "x", "latest"):
+        return True
+    unknown = False
+    for alt in rng.split("||"):
+        alt = alt.strip()
+        hy = re.fullmatch(r"(\S+)\s+-\s+(\S+)", alt)
+        toks = [f">={hy[1]}", f"<={hy[2]}"] if hy else re.sub(r"([<>=^~]+)\s+", r"\1", alt).split()
+        results = [_semver_comp(ver, t) for t in toks]
+        if None in results:
+            unknown = True
+        elif all(results):
+            return True
+    return None if unknown else False
+
+
+def label(proj, d):
+    rel = d.relative_to(proj)
+    return proj.name if rel == Path(".") else f"{proj.name}/{rel}"
+
+
+def find_dirs(proj, filename, depth=2):
+    found = []
+    for dirpath, dirnames, filenames in os.walk(proj):
+        level = len(Path(dirpath).relative_to(proj).parts)
+        dirnames[:] = [] if level >= depth else sorted(
+            d for d in dirnames if d not in PRUNE and not d.startswith("."))
+        if filename in filenames:
+            found.append(Path(dirpath))
+    return found
+
+
+def ancestors_within(proj, d):
+    rel = d.relative_to(proj).parts
+    return [proj.joinpath(*rel[:i]) for i in range(len(rel))]
+
+
+# --------------------------------------------------------------------------- setup
+
+
+def detect_setup():
+    s, home = Setup(), str(Path.home())
+    for tool, cmd in (("node", ["node", "--version"]), ("pnpm", ["pnpm", "--version"]),
+                      ("python", ["python", "--version"]), ("uv", ["uv", "--version"])):
+        rc, out, err = run(cmd, home, timeout=60)
+        setattr(s, tool, vtuple(out + err) if rc == 0 else None)
+    for tool in ("zizmor", "actions-up", "arbitre", "gh"):
+        if not shutil.which(tool):
+            s.missing.append(tool)
+    cfg = Path(os.environ.get("MISE_GLOBAL_CONFIG_FILE", Path.home() / ".config/mise/config.toml"))
+    try:
+        age = str(tomllib.loads(cfg.read_text()).get("settings", {}).get("minimum_release_age", ""))
+        m = re.fullmatch(r"(\d+)\s*([smhdw]?)", age.strip())
+        if m:
+            secs = int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "": 86400}[m[2]]
+            s.min_age_days = math.ceil(secs / 86400)
+    except (OSError, tomllib.TOMLDecodeError):
+        pass
+    return s
+
+
+def python_installed(ver):
+    mm = f"{ver[0]}.{ver[1]}"
+    roots = [Path.home() / ".local/share/mise/installs/python", Path.home() / ".local/share/uv/python"]
+    return any(any(r.glob(f"{mm}*")) or any(r.glob(f"cpython-{mm}*")) for r in roots if r.is_dir())
+
+
+# --------------------------------------------------------------------------- checks
+
+
+def check_node(ctx, proj, d):
+    who, S, out = label(proj, d), ctx.setup, []
+    add = lambda level, msg: out.append(Issue(who, "node", level, msg))
+    try:
+        pkg = json.loads((d / "package.json").read_text())
+    except (OSError, ValueError) as e:
+        add("FAIL", f"package.json does not parse: {e}")
+        return out
+
+    eff_pnpm = S.pnpm
+    pm = pkg.get("packageManager")
+    if pm:
+        name, _, raw = pm.partition("@")
+        raw = raw.split("+")[0]
+        pv = vtuple(raw)
+        if name != "pnpm":
+            add("WARN", f"packageManager is {pm}; the setup uses pnpm")
+        elif pv and S.pnpm:
+            eff_pnpm = pv
+            if pv[0] != S.pnpm[0]:
+                add("WARN", f"packageManager pins pnpm {raw}; setup has {fmt(S.pnpm)}, so pnpm runs {raw} here")
+            elif pv != S.pnpm:
+                add("INFO", f"packageManager pins pnpm {raw} (setup {fmt(S.pnpm)})")
+
+    engines = pkg.get("engines") or {}
+    for tool, have in (("node", S.node), ("pnpm", eff_pnpm)):
+        if tool in engines and have and semver_satisfies(have, str(engines[tool])) is False:
+            add("FAIL", f'engines.{tool} "{engines[tool]}" excludes {tool} {fmt(have)}')
+
+    for f in (".nvmrc", ".node-version"):
+        if (d / f).is_file():
+            raw = (d / f).read_text().strip()
+            v = vtuple(raw)
+            if v and S.node and v[0] != S.node[0]:
+                add("WARN", f"{f} pins Node {raw}; setup is Node {S.node[0]} (mise switches to {raw} in this folder)")
+
+    if any((a / "pnpm-workspace.yaml").exists() for a in ancestors_within(proj, d)):
+        return out  # workspace member: the root's lockfile covers it
+    locks = [f for f in ("pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lock", "bun.lockb")
+             if (d / f).exists()]
+    if not locks and (pkg.get("dependencies") or pkg.get("devDependencies")):
+        add("WARN", "has dependencies but no lockfile")
+    if len(locks) > 1:
+        add("WARN", f"several lockfiles: {', '.join(locks)}")
+    if "pnpm-lock.yaml" in locks:
+        cmd = ["pnpm", "install", "--frozen-lockfile", "--lockfile-only", "--ignore-scripts",
+               "--reporter=append-only"] + (["--offline"] if ctx.offline else [])
+        rc, o, e = run(cmd, d, env=ctx.env)
+        if rc:
+            add("FAIL", f"pnpm-lock.yaml does not install: {first_error(o + e)}")
+    elif locks:
+        add("INFO", f"uses {locks[0]} rather than pnpm")
+    return out
+
+
+def check_python(ctx, proj, d):
+    who, S, out = label(proj, d), ctx.setup, []
+    add = lambda level, msg: out.append(Issue(who, "python", level, msg))
+    try:
+        py = tomllib.loads((d / "pyproject.toml").read_text())
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        add("FAIL", f"pyproject.toml does not parse: {e}")
+        return out
+    project = py.get("project", {})
+    rp = project.get("requires-python")
+    if rp and S.python and py_satisfies(S.python, rp) is False:
+        add("FAIL", f'requires-python "{rp}" excludes setup Python {fmt(S.python)}')
+
+    pin, pin_raw = None, None
+    for a in [d, *reversed(ancestors_within(proj, d))]:
+        if (a / ".python-version").is_file():
+            words = (a / ".python-version").read_text().split()
+            pin_raw = words[0] if words else ""
+            pin = vtuple(pin_raw)
+            break
+    if pin and S.python:
+        if pin[:2] != S.python[:2]:
+            note = "" if python_installed(pin) else "; it is not installed, so uv will download it"
+            add("WARN", f".python-version pins {pin_raw}; setup is {fmt(S.python, 2)}{note}")
+        if rp and py_satisfies(pad(pin), rp) is False:
+            add("FAIL", f'.python-version {pin_raw} is outside requires-python "{rp}"')
+
+    has_deps = project.get("dependencies") or project.get("optional-dependencies") or py.get("dependency-groups")
+    lock_dirs = [a for a in [d, *ancestors_within(proj, d)] if (a / "uv.lock").exists()]
+    if not lock_dirs:
+        if has_deps:
+            add("WARN", "has dependencies but no uv.lock")
+    elif lock_dirs[0] == d:
+        rc, o, e = run(["uv", "lock", "--check"] + (["--offline"] if ctx.offline else []), d, env=ctx.env)
+        if rc:
+            add("FAIL", f"uv.lock is out of date or does not resolve: {first_error(e + o)}")
+
+    cfg = d / ".venv" / "pyvenv.cfg"
+    if cfg.is_file():
+        info = dict(l.split("=", 1) for l in cfg.read_text().splitlines() if "=" in l)
+        info = {k.strip(): v.strip() for k, v in info.items()}
+        vi = info.get("version_info") or info.get("version")
+        exe = d / ".venv" / "bin" / "python"
+        want = pin or S.python
+        if exe.is_symlink() and not exe.exists():
+            add("FAIL", f".venv is broken: its Python {vi or ''} is no longer installed (run uv sync)")
+        elif vi and want and vtuple(vi)[:2] != want[:2]:
+            add("WARN", f".venv runs Python {vi}, expected {fmt(want, 2)} (run uv sync)")
+    return out
+
+
+def workflow_toolchains(path):
+    """Yield (tool, raw_value) for setup-* steps in one workflow file."""
+    lines = path.read_text(errors="replace").splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^(\s*)(-\s+)?uses:\s*['\"]?([\w.-]+/[\w.-]+)@", line)
+        if not m or m.group(3) not in SETUP_ACTIONS:
+            continue
+        key, tool = SETUP_ACTIONS[m.group(3)]
+        base = len(m.group(1)) + len(m.group(2) or "")
+        for nxt in lines[i + 1:]:
+            if not nxt.strip() or nxt.lstrip().startswith("#"):
+                continue
+            if len(nxt) - len(nxt.lstrip()) < base:
+                break
+            km = re.match(rf"^\s*{re.escape(key)}:\s*(.+?)\s*(#.*)?$", nxt)
+            if km:
+                yield tool, km.group(1).strip("'\"")
+                break
+
+
+def check_actions(ctx, proj, root_pkg):
+    wf = proj / ".github" / "workflows"
+    if not wf.is_dir():
+        return []
+    S, out = ctx.setup, []
+    add = lambda level, msg: out.append(Issue(proj.name, "actions", level, msg))
+    files = sorted(list(wf.glob("*.yml")) + list(wf.glob("*.yaml")))
+
+    pm = (root_pkg or {}).get("packageManager", "")
+    pm_pnpm = pm.split("@", 1)[1].split("+")[0] if pm.startswith("pnpm@") else None
+    seen = set()
+    for f in files:
+        for tool, raw in workflow_toolchains(f):
+            if "${{" in raw or (f.name, tool, raw) in seen:
+                continue
+            seen.add((f.name, tool, raw))
+            vers = [vtuple(n) for n in re.findall(r"\d+(?:\.\d+)*", raw)]
+            if not vers:
+                continue
+            if tool == "node" and S.node and S.node[0] not in {v[0] for v in vers}:
+                add("WARN", f"{f.name}: CI sets up Node {raw}; setup is Node {S.node[0]}")
+            elif tool == "python" and S.python and S.python[:2] not in {v[:2] for v in vers}:
+                add("WARN", f"{f.name}: CI sets up Python {raw}; setup is {fmt(S.python, 2)}")
+            elif tool == "uv" and S.uv and vers[0][:2] != S.uv[:2]:
+                add("WARN", f"{f.name}: CI pins uv {raw}; setup is {fmt(S.uv)}")
+            elif tool == "pnpm":
+                if pm_pnpm and raw != pm_pnpm:
+                    add("FAIL", f"{f.name}: pnpm/action-setup version {raw} conflicts with packageManager "
+                                f"pnpm@{pm_pnpm}; the action errors when they differ (drop one)")
+                elif S.pnpm and vers[0][0] != S.pnpm[0]:
+                    add("WARN", f"{f.name}: CI pins pnpm {raw}; setup is {fmt(S.pnpm)}")
+
+    if "zizmor" not in S.missing:
+        targets = [str(p.relative_to(proj)) for p in (wf, proj / ".github" / "actions") if p.is_dir()]
+        rc, o, e = run(["zizmor", "--no-online-audits", "--format", "json", *targets], proj, timeout=120)
+        try:
+            findings = json.loads(o)
+        except ValueError:
+            add("WARN", f"zizmor could not run: {first_error(e)}")
+            findings = []
+        by_sev = {}
+        for fnd in findings:
+            sev = fnd.get("determinations", {}).get("severity", "Unknown")
+            by_sev.setdefault(sev, set()).add(fnd.get("ident", "?"))
+        for sev, level in (("High", "FAIL"), ("Medium", "WARN"), ("Low", "WARN")):
+            if sev in by_sev:
+                n = sum(1 for x in findings if x.get("determinations", {}).get("severity") == sev)
+                add(level, f"zizmor: {n} {sev.lower()} ({', '.join(sorted(by_sev[sev]))})")
+
+    if not ctx.offline and "actions-up" not in S.missing:
+        cmd = ["actions-up", "--dry-run", "--json", "-q"]
+        if S.min_age_days:
+            cmd += ["--min-age", str(S.min_age_days)]
+        rc, o, e = run(cmd, proj, timeout=180, env=ctx.env)
+        try:
+            data = json.loads(o)
+            n = data.get("summary", {}).get("totalUpdates", 0)
+            major = data.get("summary", {}).get("totalBreakingUpdates", 0)
+            if n:
+                names = sorted({u.get("action", {}).get("name", "?") for u in data.get("updates", [])})
+                more = f" +{len(names) - 3} more" if len(names) > 3 else ""
+                add("WARN", f"{n} action update(s){f', {major} major' if major else ''}: "
+                            f"{', '.join(names[:3])}{more} (actions-up -y)")
+        except ValueError:
+            add("WARN", f"actions-up could not run: {first_error(e + o)}")
+
+    if "arbitre" not in S.missing:
+        # arbitre reads .github/arbitre.yaml, or an old actionlint.yaml. Its default
+        # profile is much wider than actionlint; unless the repo picks a profile,
+        # use "correctness", the checks actionlint did.
+        cfg = next((p for p in (proj / ".github" / n for n in
+                    ("arbitre.yaml", "arbitre.yml", "actionlint.yaml", "actionlint.yml")) if p.is_file()), None)
+        cmd = ["arbitre", "--format", "json", "--no-hints"]
+        if not (cfg and re.search(r"^profile:", cfg.read_text(), re.M)):
+            cmd += ["--profile", "correctness"]
+        if ctx.offline:
+            cmd.append("--no-online")
+        rc, o, e = run(cmd, proj, timeout=120, env=ctx.env)
+        try:
+            findings = json.loads(o) if o.strip() else []
+        except ValueError:
+            add("WARN", f"arbitre could not run: {first_error(e)}")
+            findings = []
+        for sev, level in (("error", "FAIL"), ("warn", "WARN"), ("info", "INFO")):
+            hits = [x for x in findings if x.get("severity") == sev]
+            if hits:
+                ids = sorted({x.get("id", "?") for x in hits})
+                more = f" +{len(ids) - 4} more" if len(ids) > 4 else ""
+                add(level, f"arbitre: {len(hits)} {sev} ({', '.join(ids[:4])}{more})")
+    return out
+
+
+def check_dependabot(proj, node_dirs, uv_dirs):
+    need = set()
+    if (proj / ".github" / "workflows").is_dir():
+        need.add("github-actions")
+    if node_dirs:
+        need.add("npm")
+    if uv_dirs:
+        need.add("uv")
+    if (proj / "Cargo.toml").exists():
+        need.add("cargo")
+    f = next((p for p in (proj / ".github" / "dependabot.yml", proj / ".github" / "dependabot.yaml") if p.exists()), None)
+    if not need:
+        return []
+    if not f:
+        return [Issue(proj.name, "dependabot", "INFO", "no .github/dependabot.yml")]
+    have = set(re.findall(r"package-ecosystem:\s*['\"]?([\w-]+)", f.read_text()))
+    missing = sorted(need - have)
+    if missing:
+        extra = " (it lists pip, which does not update uv.lock)" if "uv" in missing and "pip" in have else ""
+        return [Issue(proj.name, "dependabot", "WARN", f"dependabot.yml does not cover: {', '.join(missing)}{extra}")]
+    return []
+
+
+def inventory(proj):
+    node_dirs = find_dirs(proj, "package.json")
+    py_dirs = find_dirs(proj, "pyproject.toml")
+    uv_dirs = [d for d in py_dirs if (d / "uv.lock").exists()]
+    root_pkg = None
+    if (proj / "package.json").exists():
+        try:
+            root_pkg = json.loads((proj / "package.json").read_text())
+        except ValueError:
+            pass
+    return node_dirs, py_dirs, uv_dirs, root_pkg
+
+
+def check_project(ctx, proj):
+    try:
+        node_dirs, py_dirs, uv_dirs, root_pkg = inventory(proj)
+        out = []
+        if "node" in ctx.only:
+            for d in node_dirs:
+                out += check_node(ctx, proj, d)
+        if "python" in ctx.only:
+            for d in py_dirs:
+                out += check_python(ctx, proj, d)
+        if "actions" in ctx.only:
+            out += check_actions(ctx, proj, root_pkg)
+        if "dependabot" in ctx.only:
+            out += check_dependabot(proj, node_dirs, uv_dirs)
+        return out
+    except Exception as e:  # one broken repo should not stop the run
+        return [Issue(proj.name, "dep-doctor", "FAIL", f"check crashed: {type(e).__name__}: {e}")]
+
+
+# --------------------------------------------------------------------------- fix
+
+
+def fix_project(ctx, proj):
+    """Update dependencies in place. Returns (project, list of step results)."""
+    S, steps = ctx.setup, []
+    rc, o, _ = run(["git", "status", "--porcelain"], proj, timeout=30)
+    if o.strip() and not ctx.allow_dirty:
+        return proj.name, ["skipped: uncommitted changes (use --allow-dirty)"]
+
+    def step(name, cmd, cwd):
+        rc, o, e = run(cmd, cwd, env=ctx.env)
+        steps.append(f"{name}: {'ok' if rc == 0 else 'failed, ' + first_error(e + o)}")
+
+    node_dirs, _, uv_dirs, _ = inventory(proj)
+    wf = proj / ".github" / "workflows"
+    if "actions" in ctx.only and wf.is_dir():
+        if "actions-up" not in S.missing:
+            cmd = ["actions-up", "-y", "-q"] + (["--min-age", str(S.min_age_days)] if S.min_age_days else [])
+            step("actions-up -y", cmd, proj)
+        if "zizmor" not in S.missing:
+            run(["zizmor", "--fix=safe", "--no-online-audits", str(wf.relative_to(proj))], proj, timeout=120)
+            steps.append("zizmor --fix=safe: done")
+    if "node" in ctx.only:
+        for d in node_dirs:
+            if not (d / "pnpm-lock.yaml").exists():
+                continue
+            pkg_file = d / "package.json"
+            text = pkg_file.read_text()
+            m = re.search(r'("packageManager"\s*:\s*")pnpm@([^"]+)(")', text)
+            cur = vtuple(m.group(2).split("+")[0]) if m else None
+            if cur and S.pnpm and cur < S.pnpm:
+                pkg_file.write_text(text[: m.start()] + f"{m.group(1)}pnpm@{fmt(S.pnpm)}{m.group(3)}" + text[m.end():])
+                steps.append(f"{label(proj, d)}: packageManager pnpm@{m.group(2).split('+')[0]} -> pnpm@{fmt(S.pnpm)}")
+            step(f"{label(proj, d)}: pnpm update", ["pnpm", "update", "--ignore-scripts"], d)
+    if "python" in ctx.only:
+        for d in uv_dirs:
+            step(f"{label(proj, d)}: uv lock --upgrade", ["uv", "lock", "--upgrade"], d)
+            if (d / ".venv").exists():
+                step(f"{label(proj, d)}: uv sync", ["uv", "sync"], d)
+    return proj.name, steps
+
+
+# --------------------------------------------------------------------------- main
+
+
+def discover(names, root):
+    if not names:
+        return sorted((d for d in root.iterdir()
+                       if d.is_dir() and d.name not in SKIP_PROJECTS and (d / ".git").exists()),
+                      key=lambda p: p.name.lower())
+    out = []
+    for n in names:
+        p = Path(n).expanduser()
+        p = p if p.is_dir() else root / n
+        if not p.is_dir():
+            sys.exit(f"dep-doctor: no such project: {n}")
+        out.append(p.resolve())
+    return out
+
+
+def run_all(fn, ctx, projects, what):
+    results, tty = [], sys.stderr.isatty()
+    with cf.ThreadPoolExecutor(ctx.jobs) as ex:
+        futs = [ex.submit(fn, ctx, p) for p in projects]
+        for i, fut in enumerate(cf.as_completed(futs), 1):
+            results.append(fut.result())
+            if tty:
+                print(f"\r{what} {i}/{len(projects)}…", end="", file=sys.stderr, flush=True)
+    if tty:
+        print("\r\033[K", end="", file=sys.stderr)
+    return results
+
+
+def print_table(issues, show_info, color):
+    rows = [i for i in issues if show_info or i.level != "INFO"]
+    rows.sort(key=lambda i: (i.project.lower(), LEVEL_ORDER[i.level], i.area, i.msg))
+    if not rows:
+        return
+    w1 = max(len(r.project) for r in rows)
+    w2 = max(len(r.area) for r in rows)
+    paint = {"FAIL": "\033[31m", "WARN": "\033[33m", "INFO": "\033[2m"}
+    for r in rows:
+        lvl = f"{paint[r.level]}{r.level}\033[0m" if color else r.level
+        print(f"{r.project:<{w1}}  {r.area:<{w2}}  {lvl}  {r.msg}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("projects", nargs="*", help="project names under the root, or paths (default: all)")
+    ap.add_argument("--root", type=Path, default=ROOT, help=f"folder of projects (default {ROOT})")
+    ap.add_argument("--only", default=",".join(AREAS), help=f"comma list of: {', '.join(AREAS)}")
+    ap.add_argument("--fix", action="store_true",
+                    help="update deps (actions-up -y, zizmor --fix=safe, pnpm update, uv lock --upgrade), then re-check")
+    ap.add_argument("--allow-dirty", action="store_true", help="with --fix, also touch repos with uncommitted changes")
+    ap.add_argument("--offline", action="store_true", help="skip network checks (actions-up; uv/pnpm offline)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="also show INFO lines")
+    ap.add_argument("-j", "--jobs", type=int, default=8)
+    ap.add_argument("--json", action="store_true", help="machine-readable output")
+    args = ap.parse_args()
+
+    only = {a.strip() for a in args.only.split(",") if a.strip()}
+    if bad := only - set(AREAS):
+        sys.exit(f"dep-doctor: unknown area(s): {', '.join(sorted(bad))}")
+
+    setup = detect_setup()
+    env = dict(os.environ)
+    if "gh" not in setup.missing and not env.get("GITHUB_TOKEN"):
+        rc, tok, _ = run(["gh", "auth", "token"], str(Path.home()), timeout=30)
+        if rc == 0 and tok.strip():
+            env["GITHUB_TOKEN"] = tok.strip()  # actions-up: avoids the 60/h anonymous limit
+    ctx = argparse.Namespace(setup=setup, only=only, offline=args.offline, jobs=args.jobs,
+                             env=env, allow_dirty=args.allow_dirty)
+    projects = discover(args.projects, args.root)
+
+    fixes = []
+    if args.fix:
+        fixes = sorted(run_all(fix_project, ctx, projects, "fixing"))
+    issues = [i for batch in run_all(check_project, ctx, projects, "checking") for i in batch]
+
+    if args.json:
+        json.dump({"setup": {k: (fmt(v) if isinstance(v, tuple) else v) for k, v in asdict(setup).items()},
+                   "fixes": dict(fixes), "issues": [asdict(i) for i in issues]}, sys.stdout, indent=2)
+        print()
+    else:
+        color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        age = f" · min release age {setup.min_age_days}d" if setup.min_age_days else ""
+        print(f"setup: node {fmt(setup.node)} · pnpm {fmt(setup.pnpm)} · python {fmt(setup.python)} "
+              f"· uv {fmt(setup.uv)}{age}")
+        if setup.missing:
+            print(f"not installed, checks skipped: {', '.join(setup.missing)}")
+        for name, steps in fixes:
+            if steps:
+                print(f"\n{name}:\n  " + "\n  ".join(steps))
+        print()
+        print_table(issues, args.verbose, color)
+        shown = [i for i in issues if args.verbose or i.level != "INFO"]
+        noisy = {i.project.split("/")[0] for i in shown}
+        fails = sum(i.level == "FAIL" for i in issues)
+        warns = sum(i.level == "WARN" for i in issues)
+        print(f"\n{len(projects)} projects · {fails} FAIL · {warns} WARN · {len(projects) - len(noisy)} clean")
+        if args.fix:
+            print("Nothing was committed: review with git diff in each project.")
+    sys.exit(1 if any(i.level == "FAIL" for i in issues) else 0)
+
+
+if __name__ == "__main__":
+    main()
